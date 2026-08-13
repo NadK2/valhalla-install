@@ -31,13 +31,37 @@ if ! docker compose version &> /dev/null; then
 fi
 
 # ------------------------------
-# 3️⃣ Create Valhalla directories
+# 3️⃣ Install Java + Planetiler
 # ------------------------------
+if ! command -v java &> /dev/null || ! java -version 2>&1 | head -n1 | grep -Eq '"(21|22|23|24|25|26)'; then
+  echo "▶ Installing OpenJDK 21..."
+  sudo apt update
+  sudo apt install -y openjdk-21-jre-headless
+fi
+
 BASE="$HOME/valhalla"
-mkdir -p "$BASE"/{tiles,osm,scripts}
+mkdir -p "$BASE"/{tiles,osm,scripts,planetiler,pmtiles}
+
+PLANETILER_JAR="$BASE/planetiler/planetiler.jar"
+
+if [ ! -f "$PLANETILER_JAR" ]; then
+  echo "▶ Downloading Planetiler..."
+  curl -fL \
+    https://github.com/onthegomap/planetiler/releases/latest/download/planetiler.jar \
+    -o "$PLANETILER_JAR"
+fi
+
+echo "▶ Java:"
+java -version
+
+echo "▶ Planetiler:"
+ls -lh "$PLANETILER_JAR"
 
 # ------------------------------
-# 4️⃣ docker-compose.yml
+# 4️⃣ Create Valhalla directories
+# ------------------------------
+# ------------------------------
+# 5️⃣ docker-compose.yml
 # ------------------------------
 cat > "$BASE/docker-compose.yml" <<EOF
 version: '3.9'
@@ -55,7 +79,7 @@ services:
 EOF
 
 # ------------------------------
-# 5️⃣ valhalla.json
+# 6️⃣ valhalla.json
 # ------------------------------
 cat > "$BASE/valhalla.json" <<EOF
 {
@@ -423,7 +447,7 @@ cat > "$BASE/valhalla.json" <<EOF
 EOF
 
 # ------------------------------
-# 6️⃣ Update script
+# 7️⃣ Valhalla update script
 # ------------------------------
 cat > "$BASE/scripts/update-valhalla.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -497,7 +521,62 @@ EOF
 chmod +x "$BASE/scripts/update-valhalla.sh"
 
 # ------------------------------
-# 7️⃣ Cleanup script
+# 8️⃣ PMTiles build script
+# ------------------------------
+cat > "$BASE/scripts/update-maptiles.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+BASE="${BASE:-$HOME/valhalla}"
+OSM_FILE="$BASE/osm/great-britain-latest.osm.pbf"
+PLANETILER_DIR="$BASE/planetiler"
+PLANETILER_JAR="$PLANETILER_DIR/planetiler.jar"
+PMTILES_DIR="$BASE/pmtiles"
+OUTPUT_FILE="$PMTILES_DIR/uk.pmtiles"
+
+mkdir -p "$PLANETILER_DIR" "$PMTILES_DIR"
+
+if [ ! -f "$OSM_FILE" ]; then
+  echo "❌ OSM file not found: $OSM_FILE"
+  exit 1
+fi
+
+if [ ! -f "$PLANETILER_JAR" ]; then
+  echo "❌ Planetiler JAR not found: $PLANETILER_JAR"
+  exit 1
+fi
+
+echo "▶ Building weekly PMTiles archive..."
+echo "   OSM:    $OSM_FILE"
+echo "   Output: $OUTPUT_FILE"
+
+# Keep Planetiler's supplementary OpenMapTiles source downloads under
+# $BASE/planetiler/data so they persist between weekly builds.
+cd "$PLANETILER_DIR"
+
+java -Xmx48g \
+  -jar "$PLANETILER_JAR" \
+  --download \
+  --osm-path="$OSM_FILE" \
+  --output="$OUTPUT_FILE" \
+  --output-format=pmtiles \
+  --maxzoom=14 \
+  --threads=8 \
+  --force
+
+if [ ! -s "$OUTPUT_FILE" ]; then
+  echo "❌ PMTiles build failed: output file missing or empty"
+  exit 1
+fi
+
+echo "✅ PMTiles build complete"
+ls -lh "$OUTPUT_FILE"
+EOF
+
+chmod +x "$BASE/scripts/update-maptiles.sh"
+
+# ------------------------------
+# 9️⃣ Cleanup script
 # ------------------------------
 cat > "$BASE/scripts/cleanup-valhalla.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -528,27 +607,45 @@ EOF
 chmod +x "$BASE/scripts/cleanup-valhalla.sh"
 
 # ------------------------------
-# 8️⃣ First build
+# 🔟 First build
 # ------------------------------
 cd "$BASE"
 docker compose up -d
 "$BASE/scripts/update-valhalla.sh"
+"$BASE/scripts/update-maptiles.sh"
 
 # ------------------------------
-# 9️⃣ User cron for updates (4 AM)
+# 1️⃣1️⃣ User cron for routing updates (4 AM daily)
 # ------------------------------
 (
-  crontab -l 2>/dev/null | grep -v 'update-valhalla.sh' || true
-  echo "0 4 * * * BASE=$BASE $BASE/scripts/update-valhalla.sh >> $BASE/valhalla-update.log 2>&1"
+  crontab -l 2>/dev/null \
+    | grep -v 'update-valhalla.sh' \
+    | grep -v 'update-maptiles.sh' \
+    || true
+
+  # Shared lock prevents Valhalla and Planetiler builds running together.
+  echo "0 4 * * * flock $BASE/build.lock env BASE=$BASE $BASE/scripts/update-valhalla.sh >> $BASE/valhalla-update.log 2>&1"
+
+  # Weekly PMTiles rebuild: Sunday at 05:00, one hour after routing cron.
+  # If the 04:00 routing build is still running, this waits for the same lock.
+  echo "0 5 * * 0 flock $BASE/build.lock env BASE=$BASE $BASE/scripts/update-maptiles.sh >> $BASE/maptiles-update.log 2>&1"
 ) | crontab -
 
 # ------------------------------
-# 🔟 Root cron for cleanup (4:30 AM)
+# 1️⃣2️⃣ Weekly PMTiles cron (Sunday 5 AM)
+# ------------------------------
+echo "▶ PMTiles cron scheduled for Sundays at 05:00"
+
+# ------------------------------
+# 1️⃣3️⃣ Root cron for cleanup (4:30 AM daily)
 # ------------------------------
 (
   sudo crontab -l 2>/dev/null | grep -v 'cleanup-valhalla.sh' || true
   echo "30 4 * * * BASE=$BASE $BASE/scripts/cleanup-valhalla.sh >> $BASE/valhalla-cleanup.log 2>&1"
 ) | sudo crontab -
 
-echo "✅ Valhalla UK installed and running"
+echo "✅ Valhalla UK + Planetiler installed and running"
 echo "➡ API: http://localhost:8002/route"
+echo "➡ PMTiles: $BASE/pmtiles/uk.pmtiles"
+echo "➡ Routing cron: daily at 04:00"
+echo "➡ PMTiles cron: Sunday at 05:00"
