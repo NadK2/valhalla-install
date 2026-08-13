@@ -58,7 +58,16 @@ echo "▶ Planetiler:"
 ls -lh "$PLANETILER_JAR"
 
 # ------------------------------
-# 4️⃣ Create Valhalla directories
+# 4️⃣ Install rclone
+# ------------------------------
+if ! command -v rclone &> /dev/null; then
+  echo "▶ Installing rclone..."
+  sudo apt update
+  sudo apt install -y rclone
+fi
+
+# ------------------------------
+# 5️⃣ Create Valhalla directories
 # ------------------------------
 # ------------------------------
 # 5️⃣ docker-compose.yml
@@ -534,6 +543,13 @@ PLANETILER_JAR="$PLANETILER_DIR/planetiler.jar"
 PMTILES_DIR="$BASE/pmtiles"
 OUTPUT_FILE="$PMTILES_DIR/uk.pmtiles"
 
+# rclone / Cloudflare R2 destination.
+# Override these in cron/environment if your names differ.
+RCLONE_REMOTE="${RCLONE_REMOTE:-r2}"
+R2_BUCKET="${R2_BUCKET:-maps}"
+R2_OBJECT="${R2_OBJECT:-uk.pmtiles}"
+R2_DEST="${RCLONE_REMOTE}:${R2_BUCKET}/${R2_OBJECT}"
+
 mkdir -p "$PLANETILER_DIR" "$PMTILES_DIR"
 
 if [ ! -f "$OSM_FILE" ]; then
@@ -543,6 +559,17 @@ fi
 
 if [ ! -f "$PLANETILER_JAR" ]; then
   echo "❌ Planetiler JAR not found: $PLANETILER_JAR"
+  exit 1
+fi
+
+if ! command -v rclone &> /dev/null; then
+  echo "❌ rclone is not installed"
+  exit 1
+fi
+
+if ! rclone listremotes | grep -Fxq "${RCLONE_REMOTE}:"; then
+  echo "❌ rclone remote '${RCLONE_REMOTE}' is not configured"
+  echo "   Run: rclone config"
   exit 1
 fi
 
@@ -571,6 +598,13 @@ fi
 
 echo "✅ PMTiles build complete"
 ls -lh "$OUTPUT_FILE"
+
+echo "▶ Uploading PMTiles to Cloudflare R2..."
+echo "   Destination: $R2_DEST"
+
+rclone copyto   "$OUTPUT_FILE"   "$R2_DEST"   --s3-no-check-bucket
+
+echo "✅ PMTiles uploaded to Cloudflare R2"
 EOF
 
 chmod +x "$BASE/scripts/update-maptiles.sh"
@@ -628,7 +662,7 @@ docker compose up -d
 
   # Weekly PMTiles rebuild: Sunday at 05:00, one hour after routing cron.
   # If the 04:00 routing build is still running, this waits for the same lock.
-  echo "0 5 * * 0 flock $BASE/build.lock env BASE=$BASE $BASE/scripts/update-maptiles.sh >> $BASE/maptiles-update.log 2>&1"
+  echo "0 5 * * 0 flock $BASE/build.lock env BASE=$BASE RCLONE_REMOTE=r2 R2_BUCKET=maps R2_OBJECT=uk.pmtiles $BASE/scripts/update-maptiles.sh >> $BASE/maptiles-update.log 2>&1"
 ) | crontab -
 
 # ------------------------------
@@ -649,3 +683,5 @@ echo "➡ API: http://localhost:8002/route"
 echo "➡ PMTiles: $BASE/pmtiles/uk.pmtiles"
 echo "➡ Routing cron: daily at 04:00"
 echo "➡ PMTiles cron: Sunday at 05:00"
+echo "➡ R2 upload default: r2:maps/uk.pmtiles"
+echo "⚠ Configure the rclone remote before the first scheduled PMTiles upload: rclone config"
