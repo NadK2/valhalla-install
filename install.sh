@@ -486,7 +486,20 @@ if [ -n "${LOCAL_MD5:-}" ] && [ "$REMOTE_MD5" = "$LOCAL_MD5" ]; then
 fi
 
 echo "▶ Downloading new UK OSM extract..."
-wget -q -O "$OSM_FILE" https://download.geofabrik.de/europe/great-britain-latest.osm.pbf
+TMP_OSM_FILE="$OSM_FILE.tmp"
+
+wget -q -O "$TMP_OSM_FILE" https://download.geofabrik.de/europe/great-britain-latest.osm.pbf
+
+DOWNLOADED_MD5=$(md5sum "$TMP_OSM_FILE" | cut -d' ' -f1)
+echo "Downloaded osm md5: $DOWNLOADED_MD5"
+
+if [ "$DOWNLOADED_MD5" != "$REMOTE_MD5" ]; then
+  echo "❌ Downloaded OSM MD5 does not match Geofabrik"
+  rm -f "$TMP_OSM_FILE"
+  exit 1
+fi
+
+mv "$TMP_OSM_FILE" "$OSM_FILE"
 
 mkdir -p "$NEW_TILES"
 
@@ -545,9 +558,9 @@ OUTPUT_FILE="$PMTILES_DIR/uk.pmtiles"
 
 # rclone / Cloudflare R2 destination.
 # Override these in cron/environment if your names differ.
-RCLONE_REMOTE="${RCLONE_REMOTE:-r2}"
-R2_BUCKET="${R2_BUCKET:-maps}"
-R2_OBJECT="${R2_OBJECT:-uk.pmtiles}"
+RCLONE_REMOTE="${RCLONE_REMOTE:-cloudflare}"
+R2_BUCKET="${R2_BUCKET:-main}"
+R2_OBJECT="${R2_OBJECT:-maps/uk.pmtiles}"
 R2_DEST="${RCLONE_REMOTE}:${R2_BUCKET}/${R2_OBJECT}"
 
 mkdir -p "$PLANETILER_DIR" "$PMTILES_DIR"
@@ -646,7 +659,14 @@ chmod +x "$BASE/scripts/cleanup-valhalla.sh"
 cd "$BASE"
 docker compose up -d
 "$BASE/scripts/update-valhalla.sh"
-"$BASE/scripts/update-maptiles.sh"
+
+if rclone listremotes 2>/dev/null | grep -Fxq "cloudflare:"; then
+  "$BASE/scripts/update-maptiles.sh"
+else
+  echo "⚠ rclone remote 'cloudflare' is not configured yet."
+  echo "  Run: rclone config"
+  echo "  Then run: $BASE/scripts/update-maptiles.sh"
+fi
 
 # ------------------------------
 # 1️⃣1️⃣ User cron for routing updates (4 AM daily)
@@ -662,7 +682,7 @@ docker compose up -d
 
   # Weekly PMTiles rebuild: Sunday at 05:00, one hour after routing cron.
   # If the 04:00 routing build is still running, this waits for the same lock.
-  echo "0 5 * * 0 flock $BASE/build.lock env BASE=$BASE RCLONE_REMOTE=r2 R2_BUCKET=maps R2_OBJECT=uk.pmtiles $BASE/scripts/update-maptiles.sh >> $BASE/maptiles-update.log 2>&1"
+  echo "0 5 * * 0 flock $BASE/build.lock env BASE=$BASE RCLONE_REMOTE=cloudflare R2_BUCKET=main R2_OBJECT=maps/uk.pmtiles $BASE/scripts/update-maptiles.sh >> $BASE/maptiles-update.log 2>&1"
 ) | crontab -
 
 # ------------------------------
@@ -683,5 +703,5 @@ echo "➡ API: http://localhost:8002/route"
 echo "➡ PMTiles: $BASE/pmtiles/uk.pmtiles"
 echo "➡ Routing cron: daily at 04:00"
 echo "➡ PMTiles cron: Sunday at 05:00"
-echo "➡ R2 upload default: r2:maps/uk.pmtiles"
-echo "⚠ Configure the rclone remote before the first scheduled PMTiles upload: rclone config"
+echo "➡ R2 upload default: cloudflare:main/maps/uk.pmtiles"
+echo "⚠ Configure the rclone remote named cloudflare before the first scheduled PMTiles upload: rclone config"
