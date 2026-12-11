@@ -4,31 +4,47 @@ set -e
 echo "▶ Valhalla UK bootstrap starting..."
 
 # ------------------------------
+# 0️⃣ Base packages
+# ------------------------------
+# jq is used by update-valhalla.sh, flock (util-linux) by the cron jobs.
+echo "▶ Installing base packages..."
+sudo apt update
+sudo apt install -y ca-certificates curl gnupg lsb-release jq wget util-linux
+
+# ------------------------------
 # 1️⃣ Install Docker if missing
 # ------------------------------
 if ! command -v docker &> /dev/null; then
   echo "▶ Installing Docker..."
-  sudo apt update
-  sudo apt install -y ca-certificates curl gnupg lsb-release
   curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /usr/share/keyrings/docker.gpg
   echo \
     "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker.gpg] \
     https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" \
     | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
   sudo apt update
-  sudo apt install -y docker-ce docker-ce-cli containerd.io
+  sudo apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
   sudo usermod -aG docker "$USER"
 fi
 
 # ------------------------------
-# 2️⃣ Install Docker Compose
+# 2️⃣ Docker Compose v2 plugin
 # ------------------------------
+# The scripts call `docker compose` (v2 plugin), not the old standalone `docker-compose`.
 if ! docker compose version &> /dev/null; then
-  echo "▶ Installing Docker Compose..."
-  sudo curl -L "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" \
-    -o /usr/local/bin/docker-compose
-  sudo chmod +x /usr/local/bin/docker-compose
+  echo "▶ Installing Docker Compose plugin..."
+  sudo apt update
+  sudo apt install -y docker-compose-plugin || sudo apt install -y docker-compose-v2
 fi
+
+# A docker group added by usermod above only applies to new logins, so this shell may not have it yet.
+# Run Docker steps in this script through as_docker so a fresh server doesn't fail with "permission denied".
+as_docker() {
+  if docker info &> /dev/null; then
+    "$@"
+  else
+    sg docker -c "$(printf '%q ' "$@")"
+  fi
+}
 
 # ------------------------------
 # 3️⃣ Install Java + Planetiler
@@ -62,24 +78,21 @@ ls -lh "$PLANETILER_JAR"
 # ------------------------------
 if ! command -v rclone &> /dev/null; then
   echo "▶ Installing rclone..."
-  sudo apt update
   sudo apt install -y rclone
 fi
 
 # ------------------------------
-# 5️⃣ Create Valhalla directories
-# ------------------------------
-# ------------------------------
 # 5️⃣ docker-compose.yml
 # ------------------------------
-cat > "$BASE/docker-compose.yml" <<EOF
-version: '3.9'
+# Valhalla listens on localhost only; the dispatch server reaches it locally.
+# (Publishing "8002:8002" would expose the routing API to the internet.)
+cat > "$BASE/docker-compose.yml" <<'EOF'
 services:
   valhalla:
     image: ghcr.io/valhalla/valhalla:latest
     container_name: valhalla
     ports:
-      - "8002:8002"
+      - "127.0.0.1:8002:8002"
     volumes:
       - ./:/data/valhalla
       - ./valhalla.json:/valhalla.json
@@ -90,7 +103,7 @@ EOF
 # ------------------------------
 # 6️⃣ valhalla.json
 # ------------------------------
-cat > "$BASE/valhalla.json" <<EOF
+cat > "$BASE/valhalla.json" <<'EOF'
 {
   "additional_data": {
     "elevation": "/data/valhalla/elevation_data"
@@ -137,7 +150,8 @@ cat > "$BASE/valhalla.json" <<EOF
       "search_cutoff": 35000,
       "street_side_max_distance": 1000,
       "street_side_tolerance": 5,
-      "min_zoom_road_class": [7, 7, 8, 10, 11, 11, 13, 14]
+      "mvt_cache_min_zoom": 12,
+      "mvt_min_zoom_road_class": [7, 7, 8, 11, 11, 12, 13, 14]
     },
     "use_connectivity": true
   },
@@ -466,11 +480,15 @@ BASE="${BASE:-$HOME/valhalla}"
 TILES="$BASE/tiles"
 OSM="$BASE/osm"
 OSM_FILE="$OSM/great-britain-latest.osm.pbf"
+TMP_OSM_FILE="$OSM_FILE.tmp"
 DATE=$(date +%Y_%m_%d_%H%M)
 NEW_TILES="$TILES/tiles_$DATE"
 NEW_TILE_TAR="$BASE/tiles_$DATE.tar"
 IMG="ghcr.io/valhalla/valhalla:latest"
 TMP_CONFIG="$BASE/valhalla.build.json"
+
+# Never leave a half-downloaded 2 GB .tmp behind if the download or a later step fails.
+trap 'rm -f "$TMP_OSM_FILE"' EXIT
 
 mkdir -p "$TILES" "$OSM"
 
@@ -485,9 +503,9 @@ if [ -n "${LOCAL_MD5:-}" ] && [ "$REMOTE_MD5" = "$LOCAL_MD5" ]; then
   exit 0
 fi
 
+# Download beside the live file, verify it, then swap it in with an atomic mv.
+# Anything reading $OSM_FILE (e.g. the Planetiler build) only ever sees a complete extract.
 echo "▶ Downloading new UK OSM extract..."
-TMP_OSM_FILE="$OSM_FILE.tmp"
-
 wget -q -O "$TMP_OSM_FILE" https://download.geofabrik.de/europe/great-britain-latest.osm.pbf
 
 DOWNLOADED_MD5=$(md5sum "$TMP_OSM_FILE" | cut -d' ' -f1)
@@ -495,7 +513,6 @@ echo "Downloaded osm md5: $DOWNLOADED_MD5"
 
 if [ "$DOWNLOADED_MD5" != "$REMOTE_MD5" ]; then
   echo "❌ Downloaded OSM MD5 does not match Geofabrik"
-  rm -f "$TMP_OSM_FILE"
   exit 1
 fi
 
@@ -555,6 +572,11 @@ PLANETILER_DIR="$BASE/planetiler"
 PLANETILER_JAR="$PLANETILER_DIR/planetiler.jar"
 PMTILES_DIR="$BASE/pmtiles"
 OUTPUT_FILE="$PMTILES_DIR/uk.pmtiles"
+BUILD_FILE="$PMTILES_DIR/uk.building.pmtiles"
+
+# A complete Great Britain build is ~1.5 GB. Builds from a truncated extract came out at 260–360 MB
+# with most roads and buildings missing, so refuse to publish anything below this size.
+MIN_BYTES="${MIN_BYTES:-1000000000}"
 
 # rclone / Cloudflare R2 destination.
 # Override these in cron/environment if your names differ.
@@ -562,6 +584,8 @@ RCLONE_REMOTE="${RCLONE_REMOTE:-cloudflare}"
 R2_BUCKET="${R2_BUCKET:-main}"
 R2_OBJECT="${R2_OBJECT:-maps/uk.pmtiles}"
 R2_DEST="${RCLONE_REMOTE}:${R2_BUCKET}/${R2_OBJECT}"
+
+trap 'rm -f "$BUILD_FILE"' EXIT
 
 mkdir -p "$PLANETILER_DIR" "$PMTILES_DIR"
 
@@ -594,20 +618,30 @@ echo "   Output: $OUTPUT_FILE"
 # $BASE/planetiler/data so they persist between weekly builds.
 cd "$PLANETILER_DIR"
 
+# Build to a separate file so a failed or rejected build never replaces the last good uk.pmtiles.
 java -Xmx48g \
   -jar "$PLANETILER_JAR" \
   --download \
   --osm-path="$OSM_FILE" \
-  --output="$OUTPUT_FILE" \
+  --output="$BUILD_FILE" \
   --output-format=pmtiles \
   --maxzoom=14 \
   --threads=8 \
   --force
 
-if [ ! -s "$OUTPUT_FILE" ]; then
+if [ ! -s "$BUILD_FILE" ]; then
   echo "❌ PMTiles build failed: output file missing or empty"
   exit 1
 fi
+
+SIZE=$(stat -c %s "$BUILD_FILE")
+if [ "$SIZE" -lt "$MIN_BYTES" ]; then
+  echo "❌ PMTiles archive is only $SIZE bytes (expected at least $MIN_BYTES)."
+  echo "   The OSM extract was probably incomplete. Not uploading; the live map is unchanged."
+  exit 1
+fi
+
+mv "$BUILD_FILE" "$OUTPUT_FILE"
 
 echo "✅ PMTiles build complete"
 ls -lh "$OUTPUT_FILE"
@@ -615,7 +649,7 @@ ls -lh "$OUTPUT_FILE"
 echo "▶ Uploading PMTiles to Cloudflare R2..."
 echo "   Destination: $R2_DEST"
 
-rclone copyto   "$OUTPUT_FILE"   "$R2_DEST"   --s3-no-check-bucket
+rclone copyto "$OUTPUT_FILE" "$R2_DEST" --s3-no-check-bucket
 
 echo "✅ PMTiles uploaded to Cloudflare R2"
 EOF
@@ -656,20 +690,21 @@ chmod +x "$BASE/scripts/cleanup-valhalla.sh"
 # ------------------------------
 # 🔟 First build
 # ------------------------------
+# Same lock as the cron jobs, so re-running this bootstrap can't overlap a scheduled build.
 cd "$BASE"
-docker compose up -d
-"$BASE/scripts/update-valhalla.sh"
+as_docker docker compose up -d
+as_docker flock "$BASE/build.lock" env BASE="$BASE" "$BASE/scripts/update-valhalla.sh"
 
 if rclone listremotes 2>/dev/null | grep -Fxq "cloudflare:"; then
-  "$BASE/scripts/update-maptiles.sh"
+  flock "$BASE/build.lock" env BASE="$BASE" "$BASE/scripts/update-maptiles.sh"
 else
   echo "⚠ rclone remote 'cloudflare' is not configured yet."
   echo "  Run: rclone config"
-  echo "  Then run: $BASE/scripts/update-maptiles.sh"
+  echo "  Then run: flock $BASE/build.lock $BASE/scripts/update-maptiles.sh"
 fi
 
 # ------------------------------
-# 1️⃣1️⃣ User cron for routing updates (4 AM daily)
+# 1️⃣1️⃣ User cron: routing (daily 04:00) and map tiles (Sunday 05:00)
 # ------------------------------
 (
   crontab -l 2>/dev/null \
@@ -677,29 +712,27 @@ fi
     | grep -v 'update-maptiles.sh' \
     || true
 
-  # Shared lock prevents Valhalla and Planetiler builds running together.
+  # Shared lock prevents the Valhalla and Planetiler builds running together.
   echo "0 4 * * * flock $BASE/build.lock env BASE=$BASE $BASE/scripts/update-valhalla.sh >> $BASE/valhalla-update.log 2>&1"
 
-  # Weekly PMTiles rebuild: Sunday at 05:00, one hour after routing cron.
-  # If the 04:00 routing build is still running, this waits for the same lock.
+  # Weekly PMTiles rebuild: Sunday at 05:00, one hour after the routing cron.
+  # If the 04:00 routing build (and its OSM download) is still running, this waits for the same lock.
   echo "0 5 * * 0 flock $BASE/build.lock env BASE=$BASE RCLONE_REMOTE=cloudflare R2_BUCKET=main R2_OBJECT=maps/uk.pmtiles $BASE/scripts/update-maptiles.sh >> $BASE/maptiles-update.log 2>&1"
 ) | crontab -
 
-# ------------------------------
-# 1️⃣2️⃣ Weekly PMTiles cron (Sunday 5 AM)
-# ------------------------------
-echo "▶ PMTiles cron scheduled for Sundays at 05:00"
+echo "▶ Routing cron scheduled daily at 04:00; PMTiles cron Sundays at 05:00"
 
 # ------------------------------
-# 1️⃣3️⃣ Root cron for cleanup (4:30 AM daily)
+# 1️⃣2️⃣ Root cron for cleanup (04:30 daily)
 # ------------------------------
+# Also takes the build lock, so it never deletes tiles while a routing build is still writing them.
 (
   sudo crontab -l 2>/dev/null | grep -v 'cleanup-valhalla.sh' || true
-  echo "30 4 * * * BASE=$BASE $BASE/scripts/cleanup-valhalla.sh >> $BASE/valhalla-cleanup.log 2>&1"
+  echo "30 4 * * * flock $BASE/build.lock env BASE=$BASE $BASE/scripts/cleanup-valhalla.sh >> $BASE/valhalla-cleanup.log 2>&1"
 ) | sudo crontab -
 
 echo "✅ Valhalla UK + Planetiler installed and running"
-echo "➡ API: http://localhost:8002/route"
+echo "➡ API: http://localhost:8002/route (localhost only)"
 echo "➡ PMTiles: $BASE/pmtiles/uk.pmtiles"
 echo "➡ Routing cron: daily at 04:00"
 echo "➡ PMTiles cron: Sunday at 05:00"
