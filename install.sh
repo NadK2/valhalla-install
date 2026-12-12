@@ -103,6 +103,8 @@ EOF
 # ------------------------------
 # 6️⃣ valhalla.json
 # ------------------------------
+# mjolnir.traffic_extract points at the traffic.tar symlink that update-valhalla.sh keeps current. Valhalla
+# memory-maps that file and reads live speeds and closures from it on every route that sends a date_time.
 cat > "$BASE/valhalla.json" <<'EOF'
 {
   "additional_data": {
@@ -484,6 +486,9 @@ TMP_OSM_FILE="$OSM_FILE.tmp"
 DATE=$(date +%Y_%m_%d_%H%M)
 NEW_TILES="$TILES/tiles_$DATE"
 NEW_TILE_TAR="$BASE/tiles_$DATE.tar"
+# Live traffic speeds, one slot per road edge of this tileset. It must be rebuilt with every new tileset:
+# edge numbering changes, and a traffic file from an older build would put speeds on the wrong roads.
+NEW_TRAFFIC_TAR="$BASE/traffic_$DATE.tar"
 IMG="ghcr.io/valhalla/valhalla:latest"
 TMP_CONFIG="$BASE/valhalla.build.json"
 
@@ -499,33 +504,39 @@ LOCAL_MD5=$(md5sum "$OSM_FILE" 2>/dev/null | cut -d' ' -f1 || true)
 echo "Local osm md5: ${LOCAL_MD5:-<missing>}"
 
 if [ -n "${LOCAL_MD5:-}" ] && [ "$REMOTE_MD5" = "$LOCAL_MD5" ]; then
-  echo "▶ OSM unchanged, skipping rebuild"
-  exit 0
+  # A server set up before live traffic has tiles but no traffic file: build both once from the same extract.
+  if [ -e "$BASE/traffic.tar" ]; then
+    echo "▶ OSM unchanged, skipping rebuild"
+    exit 0
+  fi
+  echo "▶ OSM unchanged but there is no traffic file yet, rebuilding tiles with traffic..."
+else
+  # Download beside the live file, verify it, then swap it in with an atomic mv.
+  # Anything reading $OSM_FILE (e.g. the Planetiler build) only ever sees a complete extract.
+  echo "▶ Downloading new UK OSM extract..."
+  wget -q -O "$TMP_OSM_FILE" https://download.geofabrik.de/europe/great-britain-latest.osm.pbf
+
+  DOWNLOADED_MD5=$(md5sum "$TMP_OSM_FILE" | cut -d' ' -f1)
+  echo "Downloaded osm md5: $DOWNLOADED_MD5"
+
+  if [ "$DOWNLOADED_MD5" != "$REMOTE_MD5" ]; then
+    echo "❌ Downloaded OSM MD5 does not match Geofabrik"
+    exit 1
+  fi
+
+  mv "$TMP_OSM_FILE" "$OSM_FILE"
 fi
-
-# Download beside the live file, verify it, then swap it in with an atomic mv.
-# Anything reading $OSM_FILE (e.g. the Planetiler build) only ever sees a complete extract.
-echo "▶ Downloading new UK OSM extract..."
-wget -q -O "$TMP_OSM_FILE" https://download.geofabrik.de/europe/great-britain-latest.osm.pbf
-
-DOWNLOADED_MD5=$(md5sum "$TMP_OSM_FILE" | cut -d' ' -f1)
-echo "Downloaded osm md5: $DOWNLOADED_MD5"
-
-if [ "$DOWNLOADED_MD5" != "$REMOTE_MD5" ]; then
-  echo "❌ Downloaded OSM MD5 does not match Geofabrik"
-  exit 1
-fi
-
-mv "$TMP_OSM_FILE" "$OSM_FILE"
 
 mkdir -p "$NEW_TILES"
 
 jq \
   --arg dir "/data/valhalla/tiles/$(basename "$NEW_TILES")" \
   --arg extract "/data/valhalla/$(basename "$NEW_TILE_TAR")" \
+  --arg traffic "/data/valhalla/$(basename "$NEW_TRAFFIC_TAR")" \
   '
   .mjolnir.tile_dir = $dir
   | .mjolnir.tile_extract = $extract
+  | .mjolnir.traffic_extract = $traffic
   ' \
   "$BASE/valhalla.json" > "$TMP_CONFIG"
 
@@ -540,14 +551,26 @@ docker run --rm \
   -c /data/valhalla/valhalla.build.json \
   /data/valhalla/osm/great-britain-latest.osm.pbf
 
+# --with-traffic also writes the traffic file: an empty speed slot for every road edge, which the dispatch
+# app fills with live HERE speeds and closures.
 docker run --rm \
   -v "$BASE:/data/valhalla" \
   "$IMG" \
   valhalla_build_extract \
-  -c /data/valhalla/valhalla.build.json
+  -c /data/valhalla/valhalla.build.json \
+  --with-traffic
+
+# The dispatch app's traffic job runs as this cron user and writes live speeds into the file, which the
+# container created as root, so hand it over from inside the container.
+docker run --rm \
+  -v "$BASE:/data/valhalla" \
+  --entrypoint chown \
+  "$IMG" \
+  "$(id -u):$(id -g)" "/data/valhalla/$(basename "$NEW_TRAFFIC_TAR")"
 
 ln -sfn "$(basename "$NEW_TILES")" "$TILES/current"
 ln -sfn "$(basename "$NEW_TILE_TAR")" "$BASE/tiles.tar"
+ln -sfn "$(basename "$NEW_TRAFFIC_TAR")" "$BASE/traffic.tar"
 
 cd "$BASE"
 docker compose restart valhalla
@@ -682,6 +705,15 @@ find "$BASE" -maxdepth 1 -type f -name 'tiles_*.tar' ! -name "${CURRENT_TAR:-}" 
   | awk 'NR>2 {print $2}' \
   | xargs -r rm -f
 
+# Each traffic file belongs to one tileset, so keep as many as tile archives: the current one and two older.
+echo "▶ Cleaning old Valhalla traffic archives..."
+CURRENT_TRAFFIC="$(readlink -f "$BASE/traffic.tar" 2>/dev/null | xargs -r basename || true)"
+
+find "$BASE" -maxdepth 1 -type f -name 'traffic_*.tar' ! -name "${CURRENT_TRAFFIC:-}" -printf '%T@ %p\n' \
+  | sort -nr \
+  | awk 'NR>2 {print $2}' \
+  | xargs -r rm -f
+
 echo "✅ Cleanup complete"
 EOF
 
@@ -706,6 +738,8 @@ fi
 # ------------------------------
 # 1️⃣1️⃣ User cron: routing (daily 04:00) and map tiles (Sunday 05:00)
 # ------------------------------
+# Run this bootstrap as the same user whose crontab runs the dispatch app's `php artisan schedule:run`:
+# update-valhalla.sh gives the traffic file to the user it runs as, and the app's traffic jobs write to it.
 (
   crontab -l 2>/dev/null \
     | grep -v 'update-valhalla.sh' \
@@ -734,7 +768,13 @@ echo "▶ Routing cron scheduled daily at 04:00; PMTiles cron Sundays at 05:00"
 echo "✅ Valhalla UK + Planetiler installed and running"
 echo "➡ API: http://localhost:8002/route (localhost only)"
 echo "➡ PMTiles: $BASE/pmtiles/uk.pmtiles"
-echo "➡ Routing cron: daily at 04:00"
+echo "➡ Routing cron: daily at 04:00 (rebuilds tiles.tar and traffic.tar together)"
 echo "➡ PMTiles cron: Sunday at 05:00"
 echo "➡ R2 upload default: cloudflare:main/maps/uk.pmtiles"
 echo "⚠ Configure the rclone remote named cloudflare before the first scheduled PMTiles upload: rclone config"
+echo ""
+echo "➡ Live traffic: set these in the dispatch app's .env:"
+echo "     VALHALLA_TILE_EXTRACT=$BASE/tiles.tar"
+echo "     VALHALLA_TRAFFIC_EXTRACT=$BASE/traffic.tar"
+echo "     LIVE_TRAFFIC_ENABLED=true"
+echo "     HERE_API_KEY=<your HERE key>"
